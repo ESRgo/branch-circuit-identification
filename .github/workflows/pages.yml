@@ -1,0 +1,85 @@
+name: CI and GitHub Pages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the project page
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pages-venv"
+          "$RUNNER_TEMP/pages-venv/bin/python" -m pip install 'Markdown==3.8.2'
+          mkdir -p _site
+          {
+            printf '%s\n' '<!doctype html>' '<html lang="en">' '<head>' \
+              '<meta charset="utf-8">' '<meta name="viewport" content="width=device-width, initial-scale=1">' \
+              '<title>Branch Circuit Identification</title>' '</head>' '<body>'
+            "$RUNNER_TEMP/pages-venv/bin/python" -m markdown README.md
+            printf '\n%s\n' '</body>' '</html>'
+          } > _site/index.html
+          grep -Fq '<h1>Branch Circuit Identification</h1>' _site/index.html
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+
+  check-apis:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check Gemini API access
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "$GEMINI_API_KEY" ]]; then
+            echo "::error::GEMINI_API_KEY is unavailable to GitHub Actions."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 30 \
+            --header "X-Goog-Api-Key: $GEMINI_API_KEY" \
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1' \
+            --output /dev/null
+      - name: Check Stitch MCP access
+        if: success() || failure()
+        env:
+          STITCH_API_KEY: ${{ secrets.STITCH_API_KEY }}
+        run: |
+          if [[ -z "$STITCH_API_KEY" ]]; then
+            echo "::error::STITCH_API_KEY is unavailable to GitHub Actions."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 30 \
+            --header "X-Goog-Api-Key: $STITCH_API_KEY" \
+            --header 'Content-Type: application/json' \
+            --header 'Accept: application/json, text/event-stream' \
+            --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            https://stitch.googleapis.com/mcp > "$RUNNER_TEMP/stitch-response"
+          sed -e 's/\r$//' -e 's/^data: *//' -e '/^\(event\|id\|retry\):/d' \
+            "$RUNNER_TEMP/stitch-response" |
+            jq -es 'any(.[]; .id == 1 and (.result.tools | type == "array"))' >/dev/null
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deployment
